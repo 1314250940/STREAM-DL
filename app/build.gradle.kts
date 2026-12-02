@@ -10,8 +10,8 @@ android {
         applicationId = "com.a1234.streamdl"
         minSdk = 29
         targetSdk = 37
-        versionCode = 64
-        versionName = "0.6.4"
+        versionCode = 65
+        versionName = "0.6.5"
 
         ndk {
             abiFilters += "arm64-v8a"

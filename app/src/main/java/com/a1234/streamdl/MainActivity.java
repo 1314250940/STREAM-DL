@@ -35,6 +35,8 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -59,9 +61,17 @@ public class MainActivity extends Activity {
     private static final int INK      = 0xFF101014;
 
     private static final Pattern PROGRESS = Pattern.compile("([\\d.]+)\\s*%");
-    private static final Pattern DURATION = Pattern.compile("~(\\d+)m(\\d+)s");
+    // 引擎的 tqdm 行形如 " 7.59%  268/3531 [00:00:35<07:05:27, 6.55it/s]"。
+    // 某些合并模式下不带百分比，只靠分片计数兜底。
+    private static final Pattern SEGPROG = Pattern.compile("(\\d+)/(\\d+)\\s*\\[");
+    private static final String UA = "Mozilla/5.0 (Linux; Android 16) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36";
+    private static final Pattern DURATION = Pattern.compile(
+            "~(?:([0-9]+)h)?(?:([0-9]+)m)?([0-9]+)s");
+    // 引擎对单码率播放列表会输出 "Vid Kbps" / "Vid*UNKNOWN Kbps"（无分辨率无码率），
+    // 对多码率则输出 "Vid 1920x1080 | 5000 Kbps"。两种都要认。
     private static final Pattern TRACK    = Pattern.compile(
-            "Vid\\s+(\\d+)x(\\d+)\\s*\\|\\s*(\\d+)\\s*Kbps(?:\\s*\\|\\s*([0-9a-zA-Z.]+))?");
+            "Vid(\\s*\\*)?\\s*(?:(\\d+)x(\\d+)\\s*\\|\\s*(\\d+)\\s*Kbps|UNKNOWN\\s*Kbps|Kbps)");
 
     private final ExecutorService pool = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -84,6 +94,7 @@ public class MainActivity extends Activity {
     private String chosenRes = "best";
     private final List<int[]> parsedTracks = new ArrayList<>();
     private boolean parsedOnce = false;
+    private boolean parsedForceNone = false;
 
     // 设置页
     private LinearLayout rowFormat, rowPath, rowThread;
@@ -114,6 +125,8 @@ public class MainActivity extends Activity {
         volatile boolean cancelled = false;
         volatile Process proc = null;
         TextView cancelBtn;
+        boolean forceNone = false;
+        int dur = 0;
     }
 
     @Override
@@ -401,7 +414,11 @@ public class MainActivity extends Activity {
             t.statusView.setText(t.status);
             t.statusView.setTextColor(t.statusColor);
             String sizeTxt = t.bytes > 0 ? " · " + humanSize(t.bytes) : "";
-            t.subView.setText(t.progress + "%" + sizeTxt);
+            if (t.finished || t.progress > 0) {
+                t.subView.setText(t.progress + "%" + sizeTxt);
+            } else {
+                t.subView.setText("下载中" + sizeTxt);
+            }
             if (t.cancelBtn != null) {
                 t.cancelBtn.setVisibility(t.finished ? View.GONE : View.VISIBLE);
             }
@@ -847,6 +864,7 @@ public class MainActivity extends Activity {
         parseHint.setTextColor(TXT_DIM);
         parseBtn.setEnabled(false);
         parsedOnce = false;
+        parsedForceNone = false;
 
         if (TextUtils.isEmpty(nameInput.getText())) {
             String g = guessName(url);
@@ -855,68 +873,18 @@ public class MainActivity extends Activity {
 
         pool.execute(() -> {
             try {
-                List<String> args = new ArrayList<>();
-                args.add(enginePath());
-                args.add(url);
-                args.add("--skip-download");
-                args.add("--auto-select");
-                args.add("--no-log");
-                File probeDir = new File(getCacheDir(), "probe");
-                probeDir.mkdirs();
-                args.add("--save-dir"); args.add(probeDir.getAbsolutePath());
-                args.add("--save-name"); args.add("probe");
-                args.add("--ffmpeg-binary-path"); args.add(ffmpegPath());
-
-                String ref = refererInput.getText() == null
-                        ? "" : refererInput.getText().toString().trim();
-                if (!ref.isEmpty()) {
-                    args.add("--header"); args.add("Referer: " + ref);
+                ParseOutcome po = runParseOnce(false);
+                // 引擎碰到 #EXT-X-KEY:METHOD=NONE 会报 "Failed to get KEY" 并进入
+                // binary merge 慢路径。此时即便已经解析出流，也用强制 NONE 重跑一次，
+                // 拿到干净的解析结果 + 正确的下载参数。
+                if (po.log.contains("nrecognized encryption")
+                        || po.log.contains("Failed to get KEY")) {
+                    Log.i(TAG, "retry parse with --custom-hls-method NONE");
+                    ParseOutcome po2 = runParseOnce(true);
+                    if (!po2.tracks.isEmpty() || po.tracks.isEmpty()) po = po2;
                 }
-
-                ProcessBuilder pb = baseBuilder(args);
-                pb.directory(probeDir);
-                Process p = pb.start();
-
-                List<int[]> found = new ArrayList<>();
-                StringBuilder all = new StringBuilder();
-                BufferedReader r = new BufferedReader(
-                        new InputStreamReader(p.getInputStream(), "UTF-8"), 65536);
-                StringBuilder seg = new StringBuilder();
-                int ch;
-                while ((ch = r.read()) != -1) {
-                    if (ch == '\n' || ch == '\r') {
-                        if (seg.length() > 0) {
-                            all.append(seg).append('\n');
-                            seg.setLength(0);
-                        }
-                    } else if (seg.length() < 8192) {
-                        seg.append((char) ch);
-                    }
-                }
-                if (seg.length() > 0) all.append(seg).append('\n');
-                int globalDur = 0;
-                Matcher gd = DURATION.matcher(all.toString());
-                if (gd.find()) {
-                    globalDur = Integer.parseInt(gd.group(1)) * 60 + Integer.parseInt(gd.group(2));
-                }
-                Log.i(TAG, "globalDur=" + globalDur);
-                Matcher m = TRACK.matcher(all.toString());
-                while (m.find()) {
-                    int w = Integer.parseInt(m.group(1));
-                    int h = Integer.parseInt(m.group(2));
-                    int kbps = Integer.parseInt(m.group(3));
-                    boolean dup = false;
-                    for (int[] t : found) if (t[0] == w && t[1] == h) dup = true;
-                    if (!dup) {
-                        int dur = globalDur;
-                        found.add(new int[]{w, h, kbps, dur});
-                        Log.i(TAG, "track " + w + "x" + h + " kbps=" + kbps + " dur=" + dur);
-                    }
-                }
-                int code = p.waitFor();
-                Log.i(TAG, "parse exit=" + code + " tracks=" + found.size());
-
-                final List<int[]> result = found;
+                final List<int[]> result = po.tracks;
+                final boolean forceNone = po.forceNone;
                 ui.post(() -> {
                     parseBtn.setEnabled(true);
                     if (result.isEmpty()) {
@@ -927,6 +895,7 @@ public class MainActivity extends Activity {
                     }
                     parsedTracks.addAll(result);
                     parsedOnce = true;
+                    parsedForceNone = forceNone;
                     renderTracks();
                     parseHint.setText("解析到 " + result.size() + " 档，已默认选最高");
                     parseHint.setTextColor(OK_GREEN);
@@ -942,15 +911,155 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static class ParseOutcome {
+        final List<int[]> tracks = new ArrayList<>();
+        String log = "";
+        int dur = 0;
+        boolean forceNone = false;
+    }
+
+    /** 跑一次 --skip-download。forceNone=true 时强制按不加密解析，
+     *  绕开引擎对 #EXT-X-KEY:METHOD=NONE 的 null 引用 bug。 */
+    private ParseOutcome runParseOnce(boolean forceNone) throws Exception {
+        String url = urlInput.getText().toString().trim();
+        ParseOutcome out = new ParseOutcome();
+
+        List<String> args = new ArrayList<>();
+        args.add(enginePath());
+        args.add(url);
+        args.add("--skip-download");
+        args.add("--auto-select");
+        args.add("--no-log");
+        File probeDir = new File(getCacheDir(), "probe");
+        probeDir.mkdirs();
+        args.add("--save-dir"); args.add(probeDir.getAbsolutePath());
+        args.add("--save-name"); args.add("probe");
+        args.add("--ffmpeg-binary-path"); args.add(ffmpegPath());
+        if (forceNone) {
+            args.add("--custom-hls-method"); args.add("NONE");
+        }
+
+        String ref = refererInput.getText() == null
+                ? "" : refererInput.getText().toString().trim();
+        if (!ref.isEmpty()) {
+            args.add("--header"); args.add("Referer: " + ref);
+        }
+
+        ProcessBuilder pb = baseBuilder(args);
+        pb.directory(probeDir);
+        Process p = pb.start();
+
+        StringBuilder all = new StringBuilder();
+        BufferedReader r = new BufferedReader(
+                new InputStreamReader(p.getInputStream(), "UTF-8"), 65536);
+        StringBuilder seg = new StringBuilder();
+        int ch;
+        while ((ch = r.read()) != -1) {
+            if (ch == '\n' || ch == '\r') {
+                if (seg.length() > 0) {
+                    all.append(seg).append('\n');
+                    seg.setLength(0);
+                }
+            } else if (seg.length() < 8192) {
+                seg.append((char) ch);
+            }
+        }
+        if (seg.length() > 0) all.append(seg).append('\n');
+
+        int code = p.waitFor();
+        out.log = all.toString();
+
+        Matcher gd = DURATION.matcher(out.log);
+        if (gd.find()) {
+            int h = gd.group(1) == null ? 0 : Integer.parseInt(gd.group(1));
+            int mi = gd.group(2) == null ? 0 : Integer.parseInt(gd.group(2));
+            int s = Integer.parseInt(gd.group(3));
+            out.dur = h * 3600 + mi * 60 + s;
+        }
+        Log.i(TAG, "parse exit=" + code + " dur=" + out.dur + " forceNone=" + forceNone);
+
+        Matcher m = TRACK.matcher(out.log);
+        while (m.find()) {
+            int w = m.group(2) == null ? 0 : Integer.parseInt(m.group(2));
+            int h = m.group(3) == null ? 0 : Integer.parseInt(m.group(3));
+            int kbps = m.group(4) == null ? 0 : Integer.parseInt(m.group(4));
+            boolean dup = false;
+            for (int[] t : out.tracks) if (t[0] == w && t[1] == h) dup = true;
+            if (!dup) {
+                out.tracks.add(new int[]{w, h, kbps, out.dur});
+                Log.i(TAG, "track " + w + "x" + h + " kbps=" + kbps + " dur=" + out.dur);
+            }
+        }
+        Log.i(TAG, "tracks=" + out.tracks.size());
+        out.forceNone = forceNone;
+        return out;
+    }
+
+    /** 码率未知时，用 m3u8 首个分片的实际大小反推总量，给进度条一个基准。 */
+    private long estimateBytes(String url, int totalDur) {
+        if (totalDur <= 0) return 0;
+        HttpURLConnection c = null, sc = null;
+        try {
+            c = (HttpURLConnection) new URL(url).openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(8000);
+            c.setRequestProperty("User-Agent", UA);
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(), "UTF-8"));
+            String firstSeg = null;
+            double segDur = 0;
+            String line;
+            int n = 0;
+            while ((line = r.readLine()) != null && n++ < 400) {
+                line = line.trim();
+                if (line.startsWith("#EXTINF:")) {
+                    try {
+                        segDur = Double.parseDouble(line.substring(8).split(",")[0]);
+                    } catch (Throwable ignored) {}
+                } else if (!line.isEmpty() && !line.startsWith("#")) {
+                    firstSeg = line;
+                    break;
+                }
+            }
+            r.close();
+            if (firstSeg == null || segDur <= 0) return 0;
+
+            URL base = new URL(url);
+            URL segUrl = firstSeg.startsWith("http") ? new URL(firstSeg)
+                    : new URL(base.getProtocol(), base.getHost(), base.getPort(), firstSeg);
+            sc = (HttpURLConnection) segUrl.openConnection();
+            sc.setRequestMethod("HEAD");
+            sc.setConnectTimeout(8000);
+            sc.setReadTimeout(8000);
+            sc.setRequestProperty("User-Agent", UA);
+            long len = sc.getContentLengthLong();
+            if (len <= 0) return 0;
+            long est = (long) (len / segDur * totalDur);
+            Log.i(TAG, "estimate segLen=" + len + " segDur=" + segDur
+                    + " totalDur=" + totalDur + " -> " + est);
+            return est;
+        } catch (Throwable t) {
+            Log.w(TAG, "estimate fail", t);
+            return 0;
+        } finally {
+            if (c != null) c.disconnect();
+            if (sc != null) sc.disconnect();
+        }
+    }
+
     private void renderTracks() {
         qualityBox.removeAllViews();
         parsedTracks.sort((a, b) -> Integer.compare(b[1], a[1]));
         for (int i = 0; i < parsedTracks.size(); i++) {
             int[] t = parsedTracks.get(i);
             int w = t[0], h = t[1], kbps = t[2];
+            boolean known = w > 0 && h > 0;
 
-            String tag = h >= 2160 ? "4K" : h >= 1440 ? "2K" : h + "p";
-            String label = tag + "  " + String.format("%.1f", kbps / 1000.0) + " Mbps";
+            String tag = !known ? "未知画质"
+                    : h >= 2160 ? "4K" : h >= 1440 ? "2K" : h + "p";
+            String label = known
+                    ? tag + "  " + String.format("%.1f", kbps / 1000.0) + " Mbps"
+                    : tag + (kbps > 0 ? "  " + String.format("%.1f", kbps / 1000.0) + " Mbps" : "");
 
             TextView chip = text(label, 13, i == 0 ? INK : TXT, true);
             chip.setGravity(Gravity.CENTER);
@@ -959,19 +1068,21 @@ public class MainActivity extends Activity {
 
             final int[] track = t;
             final TextView self = chip;
+            final String thisLabel = label;
             chip.setOnClickListener(v -> {
-                chosenRes = track[0] + "x" + track[1];
+                chosenRes = track[0] > 0 && track[1] > 0
+                        ? track[0] + "x" + track[1] : "best";
                 for (int j = 0; j < qualityBox.getChildCount(); j++) {
                     TextView c = (TextView) qualityBox.getChildAt(j);
                     boolean on = c == self;
                     c.setTextColor(on ? INK : TXT);
                     c.setBackground(round(on ? ACCENT : CARD, 20));
                 }
-                parseHint.setText("已选 " + label);
+                parseHint.setText("已选 " + thisLabel);
                 parseHint.setTextColor(TXT);
             });
 
-            if (i == 0) chosenRes = w + "x" + h;
+            if (i == 0) chosenRes = known ? w + "x" + h : "best";
 
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -997,12 +1108,17 @@ public class MainActivity extends Activity {
 
         TaskItem t = newTask(url, name, format,
                 parsedOnce ? chosenRes : "best");
-        if (parsedOnce) {
+        t.forceNone = parsedForceNone;
+        if (parsedOnce && !parsedTracks.isEmpty()) {
+            int[] pick = parsedTracks.get(0);
             for (int[] pt : parsedTracks) {
-                if ((pt[0] + "x" + pt[1]).equals(chosenRes) && pt.length > 3 && pt[3] > 0) {
-                    t.expectBytes = (long) pt[2] * 1000L / 8L * pt[3];
+                if ((pt[0] + "x" + pt[1]).equals(chosenRes)) { pick = pt; break; }
+            }
+            if (pick.length > 3 && pick[3] > 0) {
+                t.dur = pick[3];
+                if (pick[2] > 0) {
+                    t.expectBytes = (long) pick[2] * 1000L / 8L * pick[3];
                     Log.i(TAG, "expect=" + t.expectBytes + " for " + chosenRes);
-                    break;
                 }
             }
         }
@@ -1023,6 +1139,11 @@ public class MainActivity extends Activity {
         String outName = t.name.replaceAll("[\\\\/:*?\"<>|]", "_");
         if (outName.length() > 80) outName = outName.substring(0, 80);
 
+        if (t.expectBytes <= 0 && t.dur > 0) {
+            long est = estimateBytes(t.url, t.dur);
+            if (est > 0) t.expectBytes = est;
+        }
+
         try {
             List<String> args = new ArrayList<>();
             args.add(enginePath());
@@ -1041,6 +1162,9 @@ public class MainActivity extends Activity {
             args.add("--thread-count"); args.add(threadArg());
             args.add("--download-retry-count"); args.add("3");
             args.add("--no-log");
+            if (t.forceNone) {
+                args.add("--custom-hls-method"); args.add("NONE");
+            }
 
             String ref = refererInput.getText() == null
                     ? "" : refererInput.getText().toString().trim();
@@ -1078,6 +1202,20 @@ public class MainActivity extends Activity {
                         if (ip != lastPct) {
                             lastPct = ip;
                             updateTaskCard(t);
+                        }
+                    } catch (Throwable ignored) {}
+                } else if (clean.length() < 240
+                        && (pm = SEGPROG.matcher(clean)).find()) {
+                    try {
+                        int done = Integer.parseInt(pm.group(1));
+                        int total = Integer.parseInt(pm.group(2));
+                        if (total > 0) {
+                            int ip = (int) Math.min(99, done * 100L / total);
+                            t.progress = ip;
+                            if (ip != lastPct) {
+                                lastPct = ip;
+                                updateTaskCard(t);
+                            }
                         }
                     } catch (Throwable ignored) {}
                 } else if (!clean.trim().isEmpty()) {
