@@ -39,6 +39,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -523,7 +524,10 @@ public class MainActivity extends Activity {
 
         formatBox = new LinearLayout(this);
         formatBox.setOrientation(LinearLayout.HORIZONTAL);
-        page.addView(formatBox, lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+        HorizontalScrollView fsv = new HorizontalScrollView(this);
+        fsv.setHorizontalScrollBarEnabled(false);
+        fsv.addView(formatBox);
+        page.addView(fsv, lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 8));
         renderFormat();
 
@@ -605,14 +609,15 @@ public class MainActivity extends Activity {
         return sv;
     }
 
+    private static final String[] FORMATS = {"mp4", "mkv", "ts", "mov", "flv", "m4a"};
+
     private void renderFormat() {
         formatBox.removeAllViews();
-        String[] fmts = {"mp4", "mkv", "ts"};
-        for (String f : fmts) {
+        for (String f : FORMATS) {
             boolean on = f.equals(format);
             TextView chip = text(f.toUpperCase(), 13, on ? INK : TXT, true);
             chip.setGravity(Gravity.CENTER);
-            chip.setPadding(dp(22), dp(12), dp(22), dp(12));
+            chip.setPadding(dp(20), dp(12), dp(20), dp(12));
             chip.setBackground(round(on ? ACCENT : CARD, 20));
             chip.setOnClickListener(v -> {
                 format = f;
@@ -680,6 +685,9 @@ public class MainActivity extends Activity {
     private String fmtLabel(String f) {
         if ("mkv".equals(f)) return "MKV";
         if ("ts".equals(f)) return "TS";
+        if ("mov".equals(f)) return "MOV";
+        if ("flv".equals(f)) return "FLV";
+        if ("m4a".equals(f)) return "M4A（仅音频）";
         return "MP4";
     }
 
@@ -710,8 +718,11 @@ public class MainActivity extends Activity {
     }
 
     private void pickFormat() {
-        final String[] vals = {"mp4", "mkv", "ts"};
-        final String[] labels = {"MP4", "MKV", "TS"};
+        final String[] vals = FORMATS;
+        final String[] labels = new String[vals.length];
+        for (int i = 0; i < vals.length; i++) {
+            labels[i] = "m4a".equals(vals[i]) ? "M4A（仅音频）" : vals[i].toUpperCase(Locale.ROOT);
+        }
         int cur = 0;
         for (int i = 0; i < vals.length; i++) if (vals[i].equals(cfgFormat)) cur = i;
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_NoActionBar)
@@ -1155,7 +1166,10 @@ public class MainActivity extends Activity {
                 args.add("-sa"); args.add("best");
             }
             args.add("--ffmpeg-binary-path"); args.add(ffmpegPath());
-            args.add("-M"); args.add("format=" + t.format);
+            // 引擎只认 mp4 / mkv / ts。mov / flv / m4a 先按 mp4 下，落地后再用 ffmpeg 转容器。
+            String engineFmt = ("mov".equals(t.format) || "flv".equals(t.format)
+                    || "m4a".equals(t.format)) ? "mp4" : t.format;
+            args.add("-M"); args.add("format=" + engineFmt);
             args.add("--save-dir"); args.add(outDir.getAbsolutePath());
             args.add("--save-name"); args.add(outName);
             args.add("--tmp-dir"); args.add(tmpDir().getAbsolutePath());
@@ -1251,13 +1265,14 @@ public class MainActivity extends Activity {
 
                 // 引擎输出的 fMP4 既不带音轨也不写时长，这里用 ffmpeg 重新封装一次
                 File muxed = remuxIfNeeded(outDir, lastName, produced, logAll);
+                File converted = convertTo(outDir, muxed, t.format, logAll);
                 t.logBuf = logAll.toString();
 
-                Uri exported = exportToDownloads(muxed, outName + "." + t.format);
+                Uri exported = exportToDownloads(converted, outName + "." + t.format);
                 t.mediaUri = exported;
 
                 t.progress = 100;
-                t.bytes = muxed.length();
+                t.bytes = converted.length();
                 t.status = "已完成";
                 t.statusColor = OK_GREEN;
                 t.finished = true;
@@ -1461,12 +1476,75 @@ public class MainActivity extends Activity {
         return video;
     }
 
+    /** 把 mp4 容器换成目标容器。全程 -c copy，不重新编码，所以只换壳不损画质。
+     *  mov / flv 直接换封装；m4a 只抽音频轨。 */
+    private File convertTo(File dir, File src, String target, StringBuilder logAll) {
+        String want = target == null ? "mp4" : target.toLowerCase(Locale.ROOT);
+        String name = src.getName().toLowerCase(Locale.ROOT);
+        boolean already;
+        if ("m4a".equals(want)) already = name.endsWith(".m4a") || name.endsWith(".aac");
+        else already = name.endsWith("." + want);
+        if (already) return src;
+
+        File out = new File(dir, src.getName().replaceAll("\\.[^.]+$", "") + ".conv." + want);
+        if (out.exists()) out.delete();
+
+        List<String> args = new ArrayList<>();
+        args.add(ffmpegPath());
+        args.add("-hide_banner");
+        args.add("-y");
+        args.add("-i"); args.add(src.getAbsolutePath());
+        args.add("-c"); args.add("copy");
+        if ("m4a".equals(want)) {
+            args.add("-vn");
+            args.add("-map"); args.add("0:a:0");
+        } else {
+            args.add("-map"); args.add("0");
+            if ("mp4".equals(want) || "mov".equals(want)) {
+                args.add("-movflags"); args.add("+faststart");
+            }
+            if ("flv".equals(want)) {
+                args.add("-flvflags"); args.add("no_duration_filesize");
+            }
+        }
+        args.add(out.getAbsolutePath());
+
+        appendLog(logAll, "[conv] " + src.getName() + " -> " + out.getName());
+        try {
+            ProcessBuilder pb = baseBuilder(args);
+            pb.directory(dir);
+            Process p = pb.start();
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(p.getInputStream(), "UTF-8"), 8192);
+            StringBuilder tail = new StringBuilder();
+            int ch;
+            while ((ch = r.read()) != -1) {
+                if (tail.length() > 4000) tail.setLength(0);
+                tail.append((char) ch);
+            }
+            int c = p.waitFor();
+            if (c == 0 && out.exists() && out.length() > 0) {
+                appendLog(logAll, "[conv] 成功 " + humanSize(out.length()));
+                try { src.delete(); } catch (Throwable ignored) {}
+                return out;
+            }
+            appendLog(logAll, "[conv] 失败，退出码 " + c + "\n" + tail);
+        } catch (Throwable e) {
+            appendLog(logAll, "[conv] 异常: " + e);
+        }
+        return src;
+    }
+
     private Uri exportToDownloads(File src, String displayName) {
         try {
             ContentResolver cr = getContentResolver();
             ContentValues cv = new ContentValues();
             String mime = src.getName().endsWith(".mkv") ? "video/x-matroska"
-                    : src.getName().endsWith(".ts") ? "video/mp2t" : "video/mp4";
+                    : src.getName().endsWith(".ts") ? "video/mp2t"
+                    : src.getName().endsWith(".mov") ? "video/quicktime"
+                    : src.getName().endsWith(".flv") ? "video/x-flv"
+                    : src.getName().endsWith(".m4a") ? "audio/mp4"
+                    : "video/mp4";
             cv.put(MediaStore.MediaColumns.DISPLAY_NAME, displayName);
             cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
             cv.put(MediaStore.MediaColumns.RELATIVE_PATH, cfgPath);
